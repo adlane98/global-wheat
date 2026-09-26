@@ -27,3 +27,75 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float = 0.5) -
 
     return scores_index_sorted[kept[scores_index_sorted]]
 
+def match_predictions_in_image(pred_boxes: torch.Tensor, gt_boxes: torch.Tensor, iou_threshold: float) -> torch.Tensor:
+    iou_matrix = box_iou(pred_boxes, gt_boxes)
+    ground_truth_assigned = torch.zeros(gt_boxes.shape[0], dtype=bool)
+    true_positives = torch.zeros(pred_boxes.shape[0], dtype=bool)
+
+    if len(gt_boxes) == 0 or len(pred_boxes) == 0:
+        return true_positives
+
+    for pred_idx in range(pred_boxes.shape[0]):
+        max_value = iou_matrix[pred_idx, ...].max()
+        
+        if max_value > iou_threshold:
+            max_index = iou_matrix[pred_idx, ...].argmax()
+            ground_truth_assigned[max_index] = True 
+            true_positives[pred_idx] = True
+            iou_matrix[:, max_index] = float("-inf") 
+
+    return true_positives
+
+def accumulate_detections(predictions: list[dict[str, torch.Tensor]], ground_truths: list[dict[str, torch.Tensor]], iou_threshold: float) -> tuple[torch.Tensor, torch.Tensor, int]:
+    
+    assert len(predictions) == len(ground_truths)
+    if len(predictions) == 0:
+        return torch.zeros((0,), dtype=torch.bool), torch.zeros((0,), dtype=torch.float32), 0 
+
+    true_positives = []
+    scores = []
+    total_ground_truths = 0
+    
+    for i in range(len(predictions)):
+        scores_by_image = predictions[i]["scores"].sort(descending=True)
+        pred_sorted = predictions[i]["boxes"][scores_by_image.indices, ...] 
+        true_positives_by_image = match_predictions_in_image(pred_sorted, ground_truths[i]["boxes"], iou_threshold)
+        true_positives.append(true_positives_by_image)
+        scores.append(scores_by_image.values)
+        total_ground_truths += len(ground_truths[i]["boxes"])
+
+    true_positives = torch.cat(true_positives)
+    scores = torch.cat(scores)
+    sorted_scores = scores.sort(descending=True)
+    
+    return true_positives[sorted_scores.indices], sorted_scores.values, total_ground_truths
+
+
+def average_precision(is_true_positive: torch.Tensor, total_ground_truths: int) -> float:
+    """if total_ground_truths == 0, recall is undefined, returns -1
+    """
+    if total_ground_truths == 0:
+        return -1
+    
+    if len(is_true_positive) == 0:
+        return 0
+
+    true_positive_cumsum = is_true_positive.cumsum(dim=0)
+    false_positive_cumsum = (~is_true_positive).cumsum(dim=0)
+    precision = true_positive_cumsum / (true_positive_cumsum + false_positive_cumsum)
+    recall = true_positive_cumsum / total_ground_truths
+    precision_enveloppe = torch.tensor([max(precision[k:]) for k in range(len(precision))])
+    recall_levels = torch.arange(101) / 100
+    
+    average_precision = 0
+    for recall_value in recall_levels:
+        candidates_k = torch.where(recall >= recall_value)[0]
+        if len(candidates_k) == 0:
+            continue
+        average_precision += precision_enveloppe[candidates_k].max()
+
+    return (average_precision / 101).item()
+
+
+if __name__ == "__main__":
+    match_predictions_in_image(torch.Tensor([[0, 0, 10, 10], [0, 0, 10, 10]]), torch.Tensor([[0, 0, 10, 10]]), 0.5)

@@ -3,7 +3,7 @@ import torch
 from torchvision.ops import box_iou as torchvision_box_iou
 from torchvision.ops import nms as torchvision_nms
 
-from src.metrics import box_iou, nms
+from src.metrics import accumulate_detections, average_precision, box_iou, match_predictions_in_image, nms
 
 A = torch.tensor(
     [
@@ -181,3 +181,253 @@ def test_nms_matches_torchvision_on_random_boxes(random_boxes: torch.Tensor):
         kept = nms(random_boxes, scores, threshold)
         reference = torchvision_nms(random_boxes, scores, threshold)
         torch.testing.assert_close(kept.sort().values, reference.sort().values)
+
+
+def test_match_single_prediction_above_threshold_is_true_positive():
+    pred = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [True]
+
+
+def test_match_single_prediction_below_threshold_is_false_positive():
+    """IoU(pred, gt) = 1/3 (recouvrement de moitié), sous le seuil de 0.5."""
+    pred = torch.tensor([[5.0, 0.0, 15.0, 10.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [False]
+
+
+def test_match_output_is_boolean_and_same_length_as_predictions():
+    pred = torch.tensor([[0.0, 0.0, 10.0, 10.0], [50.0, 50.0, 60.0, 60.0], [100.0, 100.0, 110.0, 110.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.dtype == torch.bool
+    assert result.shape == (3,)
+
+
+def test_match_second_detection_of_the_same_ground_truth_is_false_positive():
+    """Deux prédictions couvrent la meme unique GT: seule la premiere (score le plus haut) est TP."""
+    pred = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 0.0, 11.0, 10.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [True, False]
+
+
+def test_match_a_later_lower_score_prediction_can_match_a_different_ground_truth():
+    pred = torch.tensor([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [True, True]
+
+
+def test_match_greedy_assignment_is_not_globally_optimal():
+    """pred0 (meilleur score) prend gt0, la seule GT qui chevauche pred1: pred1 devient FP
+    meme si un appariement different aurait pu donner deux TP."""
+    pred = torch.tensor([[0.0, 0.0, 10.0, 10.0], [2.0, 0.0, 12.0, 10.0]])
+    gt = torch.tensor([[1.0, 0.0, 11.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [True, False]
+
+
+def test_match_with_no_ground_truth_all_predictions_are_false_positives():
+    pred = torch.tensor([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]])
+    gt = torch.zeros(0, 4)
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [False, False]
+
+
+def test_match_with_no_predictions_returns_empty_boolean_tensor():
+    pred = torch.zeros(0, 4)
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.shape == (0,)
+    assert result.dtype == torch.bool
+
+
+def test_match_with_neither_predictions_nor_ground_truth():
+    result = match_predictions_in_image(torch.zeros(0, 4), torch.zeros(0, 4), 0.5)
+    assert result.shape == (0,)
+
+
+def test_match_threshold_is_strict():
+    """IoU(pred, gt) = 1/3 exactement, seuil fixe a 1/3: doit etre rejete (> strict, pas >=)."""
+    pred = torch.tensor([[5.0, 0.0, 15.0, 10.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 1 / 3)
+    assert result.tolist() == [False]
+
+
+def test_match_does_not_reuse_an_already_assigned_ground_truth_even_with_a_better_iou():
+    """pred1 a une IoU plus forte avec gt0 que pred0, mais gt0 est deja prise: pred1 est FP."""
+    pred = torch.tensor([[0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [True, False]
+
+
+def test_match_examines_every_prediction_even_with_fewer_ground_truths_than_predictions():
+    """Regression: une boucle sur range(len(gt)) ignorerait la 2e prediction ici."""
+    pred = torch.tensor([[1000.0, 1000.0, 1010.0, 1010.0], [0.0, 0.0, 10.0, 10.0]])
+    gt = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    result = match_predictions_in_image(pred, gt, 0.5)
+    assert result.tolist() == [False, True]
+
+
+def _boxes_tensor(boxes: list[list[float]]) -> torch.Tensor:
+    return torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4)
+
+
+def _prediction(boxes: list[list[float]], scores: list[float]) -> dict[str, torch.Tensor]:
+    return {"boxes": _boxes_tensor(boxes), "scores": torch.tensor(scores, dtype=torch.float32)}
+
+
+def _ground_truth(boxes: list[list[float]]) -> dict[str, torch.Tensor]:
+    return {"boxes": _boxes_tensor(boxes)}
+
+
+def test_accumulate_on_a_single_image_matches_direct_call():
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0], [100.0, 100.0, 110.0, 110.0]], [0.9, 0.3])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    is_tp, scores, total_gt = accumulate_detections(predictions, ground_truths, 0.5)
+    assert is_tp.tolist() == [True, False]
+    torch.testing.assert_close(scores, torch.tensor([0.9, 0.3]))
+    assert total_gt == 1
+
+
+def test_accumulate_pools_and_sorts_across_images_globally():
+    predictions = [
+        _prediction([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0], [100.0, 100.0, 110.0, 110.0]], [0.9, 0.8, 0.3]),
+        _prediction([[0.0, 0.0, 10.0, 10.0], [50.0, 50.0, 60.0, 60.0]], [0.95, 0.6]),
+    ]
+    ground_truths = [
+        _ground_truth([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]]),
+        _ground_truth([[0.0, 0.0, 10.0, 10.0]]),
+    ]
+    is_tp, scores, total_gt = accumulate_detections(predictions, ground_truths, 0.5)
+    assert torch.equal(scores, scores.sort(descending=True).values)
+    assert is_tp.tolist() == [True, True, True, False, False]
+    torch.testing.assert_close(scores, torch.tensor([0.95, 0.9, 0.8, 0.6, 0.3]))
+    assert total_gt == 3
+
+
+def test_accumulate_sorts_predictions_by_score_within_each_image_before_matching():
+    """Les predictions de l'image ne sont pas donnees triees: la priorite doit rester le score,
+    pas l'ordre du tenseur, sinon le TP est attribue a la mauvaise detection."""
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0], [1.0, 0.0, 11.0, 10.0]], [0.4, 0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    is_tp, scores, total_gt = accumulate_detections(predictions, ground_truths, 0.5)
+    torch.testing.assert_close(scores, torch.tensor([0.9, 0.4]))
+    assert is_tp.tolist() == [True, False]
+    assert total_gt == 1
+
+
+def test_accumulate_counts_ground_truths_of_images_with_no_predictions():
+    predictions = [_prediction([], []), _prediction([[0.0, 0.0, 10.0, 10.0]], [0.5])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]]), _ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    is_tp, scores, total_gt = accumulate_detections(predictions, ground_truths, 0.5)
+    assert len(is_tp) == 1
+    assert total_gt == 3
+
+
+def test_accumulate_all_predictions_are_false_positives_when_no_ground_truth_anywhere():
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9]), _prediction([[50.0, 50.0, 60.0, 60.0]], [0.7])]
+    ground_truths = [_ground_truth([]), _ground_truth([])]
+    is_tp, scores, total_gt = accumulate_detections(predictions, ground_truths, 0.5)
+    assert is_tp.tolist() == [False, False]
+    assert total_gt == 0
+
+
+def test_accumulate_on_an_empty_dataset_returns_empty_outputs():
+    is_tp, scores, total_gt = accumulate_detections([], [], 0.5)
+    assert is_tp.shape == (0,)
+    assert scores.shape == (0,)
+    assert total_gt == 0
+
+
+def test_accumulate_output_length_equals_total_number_of_predictions():
+    predictions = [
+        _prediction([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 11.0, 11.0]], [0.6, 0.5]),
+        _prediction([[0.0, 0.0, 10.0, 10.0]], [0.8]),
+    ]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]]), _ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    is_tp, scores, total_gt = accumulate_detections(predictions, ground_truths, 0.5)
+    assert len(is_tp) == 3
+    assert len(scores) == 3
+
+
+def test_accumulate_output_dtypes():
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    is_tp, scores, _ = accumulate_detections(predictions, ground_truths, 0.5)
+    assert is_tp.dtype == torch.bool
+    assert scores.dtype == torch.float32
+
+
+def test_accumulate_output_dtypes_stay_consistent_on_an_empty_dataset():
+    """Regression: torch.empty((0,)) est float32 par defaut, meme pour is_true_positive."""
+    is_tp, scores, _ = accumulate_detections([], [], 0.5)
+    assert is_tp.dtype == torch.bool
+    assert scores.dtype == torch.float32
+
+
+def _reference_average_precision(is_true_positive: list[bool], total_ground_truths: int) -> float:
+    """Implementation naive, volontairement non optimisee, pour comparer par fuzzing."""
+    is_tp = torch.tensor(is_true_positive)
+    tp_cum = is_tp.cumsum(0).double()
+    fp_cum = (~is_tp).cumsum(0).double()
+    precision = tp_cum / (tp_cum + fp_cum)
+    recall = tp_cum / total_ground_truths
+    envelope = torch.tensor([precision[k:].max() for k in range(len(precision))])
+    total = 0.0
+    for level in [i / 100 for i in range(101)]:
+        mask = recall >= level
+        total += envelope[mask].max().item() if mask.any() else 0.0
+    return total / 101
+
+
+def test_ap_is_one_when_every_detection_is_correct():
+    is_tp = torch.tensor([True, True, True])
+    assert average_precision(is_tp, 3) == pytest.approx(1.0)
+
+
+def test_ap_is_one_when_false_positives_come_after_all_ground_truths_are_found():
+    """Precision parfaite tant que le rappel n'a pas atteint 1, les FP en fin de liste ne coutent rien."""
+    is_tp = torch.tensor([True, True, True, False, False])
+    assert average_precision(is_tp, 3) == pytest.approx(1.0)
+
+
+def test_ap_is_zero_when_nothing_is_ever_correct():
+    is_tp = torch.tensor([False, False, False])
+    assert average_precision(is_tp, 3) == pytest.approx(0.0)
+
+
+def test_ap_hand_computed_alternating_case():
+    """TP,FP,TP,FP avec 2 GT: precision=[1, .5, 2/3, .5], enveloppe=[1, 2/3, 2/3, .5]."""
+    is_tp = torch.tensor([True, False, True, False])
+    assert average_precision(is_tp, 2) == pytest.approx(0.835, abs=1e-3)
+
+
+def test_ap_when_recall_never_reaches_one():
+    """Rate un GT sur 2: precision=[1, .5], recall plafonne a 0.5, moitie de la grille contribue 0."""
+    is_tp = torch.tensor([True, False])
+    assert average_precision(is_tp, 2) == pytest.approx(0.505, abs=1e-3)
+
+
+def test_ap_with_no_ground_truth_at_all_is_a_sentinel_not_a_crash():
+    assert average_precision(torch.tensor([True, False]), 0) == -1
+
+
+def test_ap_with_no_predictions_is_zero_not_a_crash():
+    assert average_precision(torch.zeros(0, dtype=torch.bool), 3) == 0
+
+
+@pytest.mark.parametrize("trial_seed", range(20))
+def test_ap_matches_a_reference_implementation_on_random_sequences(trial_seed: int):
+    torch.manual_seed(trial_seed)
+    length = torch.randint(1, 30, (1,)).item()
+    is_tp = torch.rand(length) > 0.4
+    total_gt = torch.randint(1, 15, (1,)).item()
+    mine = average_precision(is_tp, total_gt)
+    reference = _reference_average_precision(is_tp.tolist(), total_gt)
+    assert mine == pytest.approx(reference, abs=1e-6)
