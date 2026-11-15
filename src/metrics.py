@@ -1,5 +1,6 @@
 import torch
 
+
 def box_iou(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     up_left_corner = torch.maximum(a[:, None, :2], b[None, :, :2])
     bottom_right_corner = torch.minimum(a[:, None, 2:], b[None, :, 2:])
@@ -75,10 +76,10 @@ def average_precision(is_true_positive: torch.Tensor, total_ground_truths: int) 
     """if total_ground_truths == 0, recall is undefined, returns -1
     """
     if total_ground_truths == 0:
-        return -1
+        return -1.0
     
     if len(is_true_positive) == 0:
-        return 0
+        return 0.0
 
     true_positive_cumsum = is_true_positive.cumsum(dim=0)
     false_positive_cumsum = (~is_true_positive).cumsum(dim=0)
@@ -97,5 +98,20 @@ def average_precision(is_true_positive: torch.Tensor, total_ground_truths: int) 
     return (average_precision / 101).item()
 
 
+def mean_average_precision(predictions: list[dict[str, torch.Tensor]], ground_truths: list[dict[str, torch.Tensor]], iou_thresholds: torch.Tensor | None = None) -> float:
+    """if an image has no ground truths, the ap for this image will be discard from the computation
+    """
+    if iou_thresholds is None:
+        thresholds = torch.arange(0.5, 1.0, 0.05)
+    else:
+        thresholds = iou_thresholds
+    detections_by_threshold = [accumulate_detections(predictions, ground_truths, thr) for thr in thresholds]
+    average_precision_by_threshold = [average_precision(tp, gt) for (tp, _, gt) in detections_by_threshold]
+    average_precision_by_threshold = [ap for ap in average_precision_by_threshold if ap != -1]
+    if len(average_precision_by_threshold) == 0:
+        return 0.0
+    return torch.tensor(average_precision_by_threshold).mean().item()
+
+    
 if __name__ == "__main__":
     match_predictions_in_image(torch.Tensor([[0, 0, 10, 10], [0, 0, 10, 10]]), torch.Tensor([[0, 0, 10, 10]]), 0.5)

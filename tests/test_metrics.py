@@ -3,7 +3,14 @@ import torch
 from torchvision.ops import box_iou as torchvision_box_iou
 from torchvision.ops import nms as torchvision_nms
 
-from src.metrics import accumulate_detections, average_precision, box_iou, match_predictions_in_image, nms
+from src.metrics import (
+    accumulate_detections,
+    average_precision,
+    box_iou,
+    match_predictions_in_image,
+    mean_average_precision,
+    nms,
+)
 
 A = torch.tensor(
     [
@@ -431,3 +438,56 @@ def test_ap_matches_a_reference_implementation_on_random_sequences(trial_seed: i
     mine = average_precision(is_tp, total_gt)
     reference = _reference_average_precision(is_tp.tolist(), total_gt)
     assert mine == pytest.approx(reference, abs=1e-6)
+
+
+def test_map_is_one_when_detection_is_perfect_across_every_threshold():
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    assert mean_average_precision(predictions, ground_truths) == pytest.approx(1.0)
+
+
+def test_map_recomputes_matching_at_every_threshold_instead_of_reusing_the_first_one():
+    """Regression: IoU=100/144 est TP a 0.5 mais FP a 0.9, la mAP sur ces deux seuils
+    doit valoir (1.0 + 0.0) / 2, pas 1.0 (ce qui arriverait si le matching a 0.5
+    etait reutilise tel quel pour le seuil 0.9)."""
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 12.0, 12.0]])]
+    result = mean_average_precision(predictions, ground_truths, torch.tensor([0.5, 0.9]))
+    assert result == pytest.approx(0.5)
+
+
+def test_map_with_no_ground_truth_anywhere_returns_zero_not_a_crash():
+    """average_precision renvoie -1 (sentinelle) a chaque seuil: la moyenne doit les
+    exclure plutot que de les faire rentrer tels quels dans le calcul."""
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([])]
+    assert mean_average_precision(predictions, ground_truths) == 0
+
+
+def test_map_with_an_empty_threshold_tensor_returns_zero():
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    assert mean_average_precision(predictions, ground_truths, torch.tensor([])) == 0
+
+
+def test_map_accepts_a_multi_element_threshold_tensor_without_crashing():
+    """Regression: `if not iou_thresholds` plante des que le tensor a plus d'un element."""
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    result = mean_average_precision(predictions, ground_truths, torch.tensor([0.5, 0.6, 0.7]))
+    assert result == pytest.approx(1.0)
+
+
+def test_map_defaults_to_the_coco_grid_when_thresholds_is_none():
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 12.0, 12.0]])]
+    default = mean_average_precision(predictions, ground_truths)
+    explicit = mean_average_precision(predictions, ground_truths, torch.arange(0.5, 1.0, 0.05))
+    assert default == pytest.approx(explicit)
+
+
+def test_map_returns_a_python_float():
+    predictions = [_prediction([[0.0, 0.0, 10.0, 10.0]], [0.9])]
+    ground_truths = [_ground_truth([[0.0, 0.0, 10.0, 10.0]])]
+    result = mean_average_precision(predictions, ground_truths)
+    assert isinstance(result, float)
