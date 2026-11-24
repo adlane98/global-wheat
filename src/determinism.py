@@ -77,9 +77,10 @@ if __name__ == "__main__":
 
     images, targets = next(iter(dataloader))
 
-
-    overfit_sanity_check(model, images, targets, optimizer, 50)
     model.eval()
     predict = model(images)
+
+    overfit_sanity_check(model, images, targets, optimizer, 50)
+    
     mAP = mean_average_precision(predict, targets)
     print(mAP)

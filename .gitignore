@@ -66,3 +66,9 @@ ehthumbs.db
 .env
 .env.local
 settings.local.json
+# pixi environments
+.pixi
+*.egg-info
+
+outputs/
+multirun/

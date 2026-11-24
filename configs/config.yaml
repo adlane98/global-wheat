@@ -1,0 +1,13 @@
+defaults:
+  - train_schema
+  - _self_
+
+device: "auto"
+image_size: 128
+dataset: /Users/adlane/projets/global-wheat/data
+
+num_epochs: 50
+batch_size: 2
+lr: 0.01
+seed: 42
+num_workers: 1
