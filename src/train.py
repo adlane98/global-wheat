@@ -16,17 +16,22 @@ from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 from src.data import WheatDataset, collate_fn
 from src.determinism import set_seed, seed_worker
 from src.metrics import mean_average_precision
+from src.scheduler import warmup_cosine_factor
 
 @dataclass
 class TrainConfig:  
-    device: str = "auto"
-    image_size: int = 128
+    device: str = MISSING
+    image_size: int = MISSING
     dataset: Path = MISSING
-    num_epochs: int = 50
-    batch_size: int = 2
-    lr: float = 0.01
-    seed: int = 42
-    num_workers: int = 1
+    num_epochs: int = MISSING
+    batch_size: int = MISSING
+    lr: float = MISSING
+    seed: int = MISSING
+    num_workers: int = MISSING
+    warmup_steps: int = MISSING
+    warmup_factor: float = MISSING
+    min_factor: float = MISSING
+    grad_clip_norm: float = 10
 
 def to_device(im, tar, device):
     images = im.to(device)
@@ -59,7 +64,7 @@ def build_model(num_classes: int, image_size: int) -> torch.nn.Module:
 
     return model
 
-def train_one_epoch(model, loader, optimizer, device, epoch_idx) -> float:
+def train_one_epoch(model, loader, optimizer, scheduler, max_norm, device, epoch_idx) -> float:
     cumulative_loss = 0
     print_step = 10
 
@@ -70,12 +75,14 @@ def train_one_epoch(model, loader, optimizer, device, epoch_idx) -> float:
         predict = model(images, targets)
         loss_total = sum(predict.values())
         loss_total.backward()
+        total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
         optimizer.step()
+        scheduler.step()
 
         cumulative_loss += loss_total.item()
 
         if (i+1) % print_step == 0:
-            print(f"Step {i} = {loss_total.item()}")
+            print(f"Step {i} - Loss = {loss_total.item()}, LR = {optimizer.param_groups[0]["lr"]}, norm = {total_norm.item()}")
 
     mean_loss = cumulative_loss / len(loader)
     print(f"Epoch {epoch_idx} - Mean loss = {mean_loss}")
@@ -131,6 +138,7 @@ def main(cfg: TrainConfig) -> None:
             pin_memory=True
     )
 
+    total_steps = cfg.num_epochs * len(train_loader)
 
     val_dataset = WheatDataset(data_path / "competition_val.csv", data_path / "images", image_size=image_size)    
     val_loader = DataLoader(
@@ -147,6 +155,11 @@ def main(cfg: TrainConfig) -> None:
     model = build_model(2, image_size).to(device)
     optimizer = optim.SGD(model.parameters(), lr=cfg.lr, momentum=0.9)
 
+    scheduler = optim.lr_scheduler.LambdaLR(
+        optimizer, 
+        lr_lambda=lambda step: warmup_cosine_factor(step, cfg.warmup_steps, total_steps, cfg.warmup_factor, cfg.min_factor)
+    )
+    
     current_time_str = datetime.now().strftime("%Y%m%d-%H%M%S")
     runs_dir = Path(f"runs/{current_time_str}")
     runs_dir.mkdir(exist_ok=True, parents=True)
@@ -154,7 +167,7 @@ def main(cfg: TrainConfig) -> None:
     num_epochs = cfg.num_epochs
     best_map = -1
     for i in range(num_epochs):
-        train_one_epoch(model, train_loader, optimizer, device, i)
+        train_one_epoch(model, train_loader, optimizer, scheduler, cfg.grad_clip_norm, device, i)
         metrics = evaluate(model, val_loader, device, i)
         if metrics["map"] > best_map:
             torch.save(model.state_dict(), runs_dir / f"best.pt")
@@ -162,6 +175,7 @@ def main(cfg: TrainConfig) -> None:
             print(f"Best model found at epoch {i}. Save it in {runs_dir / f'best.pt'}")
         torch.save(model.state_dict(), runs_dir / "last.pt")
         print(f"Save model of epoch {i}. Save it in {runs_dir / 'last.pt'}")
+
 
 if __name__ == "__main__":
     main()

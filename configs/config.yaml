@@ -11,3 +11,7 @@ batch_size: 2
 lr: 0.01
 seed: 42
 num_workers: 1
+warmup_factor: 0.001
+warmup_steps: 16
+min_factor: 0.0
+grad_clip_norm: 8
