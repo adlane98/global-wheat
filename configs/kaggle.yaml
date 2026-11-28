@@ -4,7 +4,7 @@ defaults:
 
 device: "cuda"
 image_size: 768
-dataset: /Users/adlane/projets/global-wheat/data
+dataset: /kaggle/working/global-wheat/data
 
 num_epochs: 50
 batch_size: 4
