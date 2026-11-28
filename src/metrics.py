@@ -85,7 +85,8 @@ def average_precision(is_true_positive: torch.Tensor, total_ground_truths: int) 
     false_positive_cumsum = (~is_true_positive).cumsum(dim=0)
     precision = true_positive_cumsum / (true_positive_cumsum + false_positive_cumsum)
     recall = true_positive_cumsum / total_ground_truths
-    precision_enveloppe = torch.tensor([max(precision[k:]) for k in range(len(precision))])
+    # precision_enveloppe = torch.tensor([max(precision[k:]) for k in range(len(precision))])
+    precision_enveloppe = precision.flip(dims=[0]).cummax(dim=0).values.flip(dims=[0])
     recall_levels = torch.arange(101) / 100
     
     average_precision = 0
