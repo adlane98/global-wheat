@@ -32,6 +32,7 @@ class TrainConfig:
     warmup_factor: float = MISSING
     min_factor: float = MISSING
     grad_clip_norm: float = 10
+    use_amp: bool = MISSING
 
 def to_device(im, tar, device):
     images = im.to(device)
@@ -64,19 +65,22 @@ def build_model(num_classes: int, image_size: int) -> torch.nn.Module:
 
     return model
 
-def train_one_epoch(model, loader, optimizer, scheduler, max_norm, device, epoch_idx) -> float:
+def train_one_epoch(model, loader, optimizer, scheduler, max_norm, scaler, device, epoch_idx) -> float:
     cumulative_loss = 0
     print_step = 10
-
     model.train()
     for i, (images, targets) in enumerate(loader):
         images, targets = to_device(images, targets, device)
         optimizer.zero_grad()
-        predict = model(images, targets)
-        loss_total = sum(predict.values())
-        loss_total.backward()
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=scaler.is_enabled()):
+            predict = model(images, targets)
+            loss_total = sum(predict.values())
+        scaled_loss = scaler.scale(loss_total)
+        scaled_loss.backward()
+        scaler.unscale_(optimizer)
         total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         scheduler.step()
 
         cumulative_loss += loss_total.item()
@@ -154,6 +158,7 @@ def main(cfg: TrainConfig) -> None:
 
     model = build_model(2, image_size).to(device)
     optimizer = optim.SGD(model.parameters(), lr=cfg.lr, momentum=0.9)
+    scaler = torch.amp.GradScaler("cuda", enabled=cfg.use_amp)
 
     scheduler = optim.lr_scheduler.LambdaLR(
         optimizer, 
@@ -167,7 +172,7 @@ def main(cfg: TrainConfig) -> None:
     num_epochs = cfg.num_epochs
     best_map = -1
     for i in range(num_epochs):
-        train_one_epoch(model, train_loader, optimizer, scheduler, cfg.grad_clip_norm, device, i)
+        train_one_epoch(model, train_loader, optimizer, scheduler, cfg.grad_clip_norm, scaler, device, i)
         metrics = evaluate(model, val_loader, device, i)
         if metrics["map"] > best_map:
             torch.save(model.state_dict(), runs_dir / f"best.pt")

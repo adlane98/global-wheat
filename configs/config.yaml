@@ -15,3 +15,4 @@ warmup_factor: 0.001
 warmup_steps: 16
 min_factor: 0.0
 grad_clip_norm: 8
+use_amp: true
