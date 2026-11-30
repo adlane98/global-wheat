@@ -52,7 +52,10 @@ def to_cpu(preds):
     predict = []
 
     for p in preds:
-        predict.append({k: v.to("cpu") for k, v in p.items()})
+        predict.append({
+            k: v.cpu().float() if v.is_floating_point() else v.cpu()
+            for k, v in p.items()
+        })
 
     return predict
 
@@ -113,7 +116,7 @@ def train_one_epoch(model, loader, optimizer, scheduler, max_norm, scaler, devic
 
     return mean_loss
 
-def evaluate(model, loader, device, epoch_idx) -> dict[str, float]:
+def evaluate(model, loader, use_amp, device, epoch_idx) -> dict[str, float]:
     # TODO: model.eval(), prédictions sur TOUT le loader, puis un seul appel aux métriques
     # retourne {"map": ..., "map_50": ...}
     model.eval()
@@ -125,7 +128,8 @@ def evaluate(model, loader, device, epoch_idx) -> dict[str, float]:
     with torch.inference_mode():
         for images, targets in loader:
             images = images.to(device)
-            predict = to_cpu(model(images))
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
+                predict = to_cpu(model(images))
             all_predictions.extend(predict)
             all_ground_truths.extend(targets)
     inference_time = time.perf_counter() - inference_start
@@ -198,7 +202,7 @@ def main(cfg: TrainConfig) -> None:
     best_map = -1
     for i in range(num_epochs):
         train_one_epoch(model, train_loader, optimizer, scheduler, cfg.grad_clip_norm, scaler, device, i)
-        metrics = evaluate(model, val_loader, device, i)
+        metrics = evaluate(model, val_loader, cfg.use_amp, device, i)
         if metrics["map"] > best_map:
             torch.save(model.state_dict(), runs_dir / f"best.pt")
             best_map = metrics["map"]
