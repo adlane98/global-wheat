@@ -2,6 +2,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import time
 
 import hydra
 from hydra.core.config_store import ConfigStore
@@ -69,7 +70,14 @@ def train_one_epoch(model, loader, optimizer, scheduler, max_norm, scaler, devic
     cumulative_loss = 0
     print_step = 10
     model.train()
+    first_batch_time, data_time, compute_time = 0.0, 0.0, 0.0
+    epoch_start = end = time.perf_counter()
     for i, (images, targets) in enumerate(loader):
+        start = time.perf_counter()
+        if i == 0:
+            first_batch_time = start - end
+        else:
+            data_time += start - end
         images, targets = to_device(images, targets, device)
         optimizer.zero_grad()
         with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=scaler.is_enabled()):
@@ -88,6 +96,18 @@ def train_one_epoch(model, loader, optimizer, scheduler, max_norm, scaler, devic
         if (i+1) % print_step == 0:
             print(f"Step {i} - Loss = {loss_total.item()}, LR = {optimizer.param_groups[0]["lr"]}, norm = {total_norm.item()}")
 
+        if device == "cuda":
+            torch.cuda.synchronize()
+        end = time.perf_counter()
+        compute_time += end - start
+
+    epoch_time = time.perf_counter() - epoch_start
+    print(
+        f"[timing] train: total = {epoch_time:.1f}s, "
+        f"first batch = {first_batch_time:.1f}s, "
+        f"data = {data_time:.1f}s ({data_time / len(loader):.3f}s/step), "
+        f"compute = {compute_time:.1f}s ({compute_time / len(loader):.3f}s/step)"
+    )
     mean_loss = cumulative_loss / len(loader)
     print(f"Epoch {epoch_idx} - Mean loss = {mean_loss}")
 
@@ -101,16 +121,21 @@ def evaluate(model, loader, device, epoch_idx) -> dict[str, float]:
     all_predictions = []
     all_ground_truths = []
 
+    inference_start = time.perf_counter()
     with torch.inference_mode():
         for images, targets in loader:
             images = images.to(device)
             predict = to_cpu(model(images))
             all_predictions.extend(predict)
             all_ground_truths.extend(targets)
+    inference_time = time.perf_counter() - inference_start
 
+    map_start = time.perf_counter()
     map = mean_average_precision(all_predictions, all_ground_truths)
     map50 = mean_average_precision(all_predictions, all_ground_truths, iou_thresholds=torch.Tensor([0.5]))
+    map_time = time.perf_counter() - map_start
 
+    print(f"[timing] val: inference = {inference_time:.1f}s, mAP = {map_time:.1f}s")
     print(f"Epoch {epoch_idx} - Validation - mAP = {map}")
     print(f"Epoch {epoch_idx} - Validation - mAP50 = {map50}")
 
